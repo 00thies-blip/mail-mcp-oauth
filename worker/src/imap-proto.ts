@@ -358,6 +358,39 @@ export function findTextPart(bs: ImapValue | undefined): TextPart | null {
   return walk(bs, "") ?? html;
 }
 
+export interface PdfPart {
+  path: string;
+  name: string;
+  encoding: string;
+  size: number; // encoded octets
+}
+
+/** PDF attachments of a BODYSTRUCTURE (application/pdf, or octet-stream with a .pdf name); forwarded mails are not opened. */
+export function findPdfParts(bs: ImapValue | undefined): PdfPart[] {
+  const out: PdfPart[] = [];
+  const param = (list: ImapValue | undefined, key: RegExp): string => {
+    if (!Array.isArray(list)) return "";
+    for (let i = 0; i + 1 < list.length; i += 2) if (key.test(asText(list[i]) ?? "")) return asText(list[i + 1]) ?? "";
+    return "";
+  };
+  const walk = (node: ImapValue | undefined, path: string): void => {
+    if (!Array.isArray(node)) return;
+    if (Array.isArray(node[0])) {
+      for (let i = 0; i < node.length && Array.isArray(node[i]); i++) walk(node[i], path ? `${path}.${i + 1}` : `${i + 1}`);
+      return;
+    }
+    if ((asText(node[0]) ?? "").toLowerCase() !== "application") return;
+    let name = param(node[2], /^name\*?$/i);
+    // disposition: ("attachment" ("filename" "x.pdf")), somewhere after the basic fields
+    for (const n of node.slice(7)) if (!name && Array.isArray(n) && /^(attachment|inline)$/i.test(asText(n[0]) ?? "")) name = param(n[1], /^filename\*?$/i);
+    const subtype = (asText(node[1]) ?? "").toLowerCase();
+    if (subtype !== "pdf" && !(subtype === "octet-stream" && /\.pdf$/i.test(name))) return;
+    out.push({ path: path || "1", name, encoding: (asText(node[5]) ?? "").toLowerCase(), size: Number(asText(node[6])) || 0 });
+  };
+  walk(bs, "");
+  return out;
+}
+
 /** Readable text from HTML (also from a truncated fragment): drops head/style/script/comments, tags and entities. */
 export function htmlToText(html: string): string {
   return html

@@ -12,6 +12,7 @@ import {
   decodePartPreview,
   encodeMailboxName,
   fetchMap,
+  findPdfParts,
   findTextPart,
   htmlToText,
   imapDate,
@@ -20,6 +21,7 @@ import {
   parseInternalDate,
   quote,
   type ImapValue,
+  type PdfPart,
   type TextPart,
 } from "./imap-proto.js";
 import type { CommandPart } from "./imap-conn.js";
@@ -97,6 +99,9 @@ export async function withImap<T>(auth: ImapAuth, fn: (c: ImapClient) => Promise
     await conn.logout();
   }
 }
+
+/** Stückgröße für Anhänge (Oktette, kodiert). */
+const PART_CHUNK = 128 * 1024;
 
 export class ImapClient {
   private selected: { path: string; readOnly: boolean; exists: number } | null = null;
@@ -273,6 +278,41 @@ export class ImapClient {
     const uids = await this.search([`SINCE ${imapDate(since)}`, flat]);
     if (uids.length === 0) return [];
     return this.summaries(uids.slice(-Math.min(limit, 300)).join(","), true, false);
+  }
+
+  /** Rechnungsmails (ShopRPC.belegPdf, nur lesen): Umschlag und PDF-Anhänge einer Mail, ohne ihren Inhalt zu laden. */
+  async pdfParts(mailbox: string, uid: number): Promise<{ from: string | null; date: string | null; messageId: string | null; parts: PdfPart[] }> {
+    await this.open(mailbox, true);
+    const r = await this.conn.command([`UID FETCH ${uid} (UID ENVELOPE BODYSTRUCTURE)`]);
+    const d = r.data.find((x) => x.tokens[1] === "FETCH" && Array.isArray(x.tokens[2]));
+    if (!d) throw new ImapError(`Message UID ${uid} not found in ${mailbox}`);
+    const m = fetchMap(d.tokens[2] as ImapValue[]);
+    const env = parseEnvelope(m.get("ENVELOPE"));
+    return { from: env.from, date: env.date, messageId: env.messageId, parts: findPdfParts(m.get("BODYSTRUCTURE")) };
+  }
+
+  /**
+   * Ein Anhang so, wie ihn der Server liefert (base64), ohne Zeilenumbrüche. In Stücken geholt: der Lesepuffer der
+   * Verbindung wird je Netzpaket kopiert, ein großer Anhang am Stück würde die CPU-Grenze des Gratistarifs reißen.
+   */
+  async partBase64(mailbox: string, uid: number, path: string, size: number): Promise<string> {
+    if (!/^\d+(\.\d+)*$/.test(path)) throw new ImapError("bad part path");
+    await this.open(mailbox, true);
+    const teile: string[] = [];
+    for (let von = 0; von < size; von += PART_CHUNK) {
+      const r = await this.conn.command([`UID FETCH ${uid} (UID BODY.PEEK[${path}]<${von}.${PART_CHUNK}>)`]);
+      let teil: string | null = null;
+      for (const d of r.data) {
+        if (d.tokens[1] !== "FETCH" || !Array.isArray(d.tokens[2])) continue;
+        const body = [...fetchMap(d.tokens[2]).entries()].find(([k]) => k.startsWith("BODY["))?.[1];
+        if (body instanceof Uint8Array) teil = new TextDecoder("latin1").decode(body);
+        else if (typeof body === "string") teil = body;
+      }
+      // Ein fehlendes Stück ergäbe ein kaputtes PDF: lieber abbrechen, der Aufrufer versucht es wieder
+      if (teil === null || teil.length !== Math.min(PART_CHUNK, size - von)) throw new ImapError(`Part ${path} of UID ${uid} incomplete`);
+      teile.push(teil);
+    }
+    return teile.join("").replace(/[\r\n]+/g, "");
   }
 
   /** Pfad des Ordners mit allen Mails (Gmail: \\All), sonst INBOX. */
